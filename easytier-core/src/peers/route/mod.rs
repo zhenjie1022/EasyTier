@@ -126,6 +126,12 @@ pub trait Route {
         None
     }
 
+    /// #1693: exact overlay-host hit only (no subnet-proxy LPM), so callers can
+    /// rank static routes above automatic subnet-proxy routes.
+    async fn get_peer_id_by_ipv4_exact(&self, _ipv4: &Ipv4Addr) -> Option<PeerId> {
+        None
+    }
+
     async fn get_peer_id_by_ipv6(&self, _ipv6: &Ipv6Addr) -> Option<PeerId> {
         None
     }

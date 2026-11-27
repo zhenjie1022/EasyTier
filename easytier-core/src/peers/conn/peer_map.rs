@@ -262,6 +262,17 @@ impl PeerMap {
         None
     }
 
+    /// #1693: exact overlay-host hit only (bypasses subnet-proxy LPM).
+    pub async fn get_peer_id_by_ipv4_exact(&self, ipv4: &Ipv4Addr) -> Option<PeerId> {
+        for route in self.routes.read().await.iter() {
+            let peer_id = route.get_peer_id_by_ipv4_exact(ipv4).await;
+            if peer_id.is_some() {
+                return peer_id;
+            }
+        }
+        None
+    }
+
     pub async fn get_peer_id_by_ipv6(&self, ipv6: &Ipv6Addr) -> Option<PeerId> {
         for route in self.routes.read().await.iter() {
             let peer_id = route.get_peer_id_by_ipv6(ipv6).await;

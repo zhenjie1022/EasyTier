@@ -1076,6 +1076,31 @@ pub(crate) async fn resolve_url_addrs(
         .host()
         .ok_or_else(|| anyhow::anyhow!("URL has no host: {url}"))?;
     let port = url.port().unwrap_or(default_port);
+    // #1694: pin the connect target to explicit IP(s) via `?connect_ip=IP[,IP...]`
+    // while keeping the URL host intact, so SNI / HTTP Host still carry the real
+    // domain. For Cloudflare/CDN setups where DNS returns a high-latency edge IP
+    // but the connection must target a hand-picked one.
+    if let Some(pinned) = url
+        .query_pairs()
+        .find(|(k, _)| k == "connect_ip")
+        .map(|(_, v)| v.into_owned())
+    {
+        let addrs: Vec<SocketAddr> = pinned
+            .split(',')
+            .filter_map(|s| s.trim().parse::<IpAddr>().ok())
+            .map(|ip| SocketAddr::new(ip, port))
+            .filter(|addr| match ip_version {
+                IpVersion::V4 => addr.is_ipv4(),
+                IpVersion::V6 => addr.is_ipv6(),
+                IpVersion::Both => true,
+            })
+            .collect();
+        if addrs.is_empty() {
+            return Err(anyhow::anyhow!("invalid connect_ip in peer URL: {pinned}"));
+        }
+        return Ok(addrs);
+    }
+
     let addrs = match host {
         url::Host::Ipv4(addr) => vec![SocketAddr::new(IpAddr::V4(addr), port)],
         url::Host::Ipv6(addr) => vec![SocketAddr::new(IpAddr::V6(addr), port)],

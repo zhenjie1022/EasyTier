@@ -25,6 +25,9 @@ pub struct CoreRuntimeConfig {
     pub gateway: GatewayRuntimeConfig,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub manual_routes: Option<BTreeSet<Ipv4Cidr>>,
+    /// #1693: destination CIDRs from static routes, auto-installed into the TUN.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub static_route_cidrs: Option<BTreeSet<Ipv4Cidr>>,
     pub proxy: ProxyRuntimeConfig,
     #[serde(default)]
     pub public_ipv6_auto: bool,
@@ -41,6 +44,7 @@ impl Default for CoreRuntimeConfig {
             dhcp_ipv6_cidr: None,
             gateway: GatewayRuntimeConfig::default(),
             manual_routes: None,
+            static_route_cidrs: None,
             proxy: ProxyRuntimeConfig::default(),
             public_ipv6_auto: false,
             public_ipv6_provider: PublicIpv6ProviderConfig {

@@ -14,12 +14,18 @@ use crate::{
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct ProxyCidrConfigSnapshot {
     pub manual_routes: Option<BTreeSet<Ipv4Cidr>>,
+    pub static_route_cidrs: BTreeSet<Ipv4Cidr>,
 }
 
 impl From<&CoreInstanceRuntimeConfig> for ProxyCidrConfigSnapshot {
     fn from(config: &CoreInstanceRuntimeConfig) -> Self {
         Self {
             manual_routes: config.services.manual_routes.clone(),
+            static_route_cidrs: config
+                .services
+                .static_route_cidrs
+                .clone()
+                .unwrap_or_default(),
         }
     }
 }
@@ -77,10 +83,15 @@ pub(crate) fn resolve_proxy_cidrs(
     peer_routes: BTreeSet<Ipv4Cidr>,
     config: ProxyCidrConfigSnapshot,
 ) -> BTreeSet<Ipv4Cidr> {
-    if let Some(manual_routes) = config.manual_routes {
-        return manual_routes;
-    }
-    peer_routes
+    // #1693: manual routes replace peer routes when set; static route CIDRs are
+    // always added so their destinations reach the overlay regardless of mode.
+    let mut result = if let Some(manual_routes) = config.manual_routes {
+        manual_routes
+    } else {
+        peer_routes
+    };
+    result.extend(config.static_route_cidrs);
+    result
 }
 
 pub(crate) fn diff_proxy_cidrs(
@@ -212,9 +223,34 @@ mod tests {
             cidrs(&["10.0.0.0/8"]),
             ProxyCidrConfigSnapshot {
                 manual_routes: Some(cidrs(&["192.0.2.0/24"])),
+                static_route_cidrs: Default::default(),
             },
         );
         assert_eq!(resolved, cidrs(&["192.0.2.0/24"]));
+    }
+
+    #[test]
+    fn static_route_cidrs_added_to_peer_routes() {
+        let resolved = resolve_proxy_cidrs(
+            cidrs(&["10.0.0.0/8"]),
+            ProxyCidrConfigSnapshot {
+                manual_routes: None,
+                static_route_cidrs: cidrs(&["192.168.1.0/24"]),
+            },
+        );
+        assert_eq!(resolved, cidrs(&["10.0.0.0/8", "192.168.1.0/24"]));
+    }
+
+    #[test]
+    fn static_routes_merge_even_with_manual_routes() {
+        let resolved = resolve_proxy_cidrs(
+            cidrs(&["10.0.0.0/8"]),
+            ProxyCidrConfigSnapshot {
+                manual_routes: Some(cidrs(&["192.0.2.0/24"])),
+                static_route_cidrs: cidrs(&["192.168.5.0/24"]),
+            },
+        );
+        assert_eq!(resolved, cidrs(&["192.0.2.0/24", "192.168.5.0/24"]));
     }
 
     #[test]
@@ -223,6 +259,7 @@ mod tests {
             cidrs(&["10.0.0.0/8"]),
             ProxyCidrConfigSnapshot {
                 manual_routes: None,
+                static_route_cidrs: Default::default(),
             },
         );
         let diff = diff_proxy_cidrs(&cidrs(&["10.0.0.0/8", "172.16.0.0/12"]), current);

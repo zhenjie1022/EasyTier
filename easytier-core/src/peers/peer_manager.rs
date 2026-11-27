@@ -209,6 +209,8 @@ pub struct PortablePeerManagerConfig {
     pub snapshot: PeerRuntimeSnapshot,
     pub route_algo: RouteAlgoType,
     pub exit_nodes: Vec<IpAddr>,
+    /// #1693: destination CIDR -> gateway peer virtual IPv4 (local-only, not flooded).
+    pub static_routes: Vec<(cidr::Ipv4Cidr, Ipv4Addr)>,
     /// Defaults inherited by peer contexts created for foreign networks.
     ///
     /// This is explicit because those contexts participate in the same
@@ -240,6 +242,7 @@ impl PortablePeerManagerConfig {
             snapshot: PeerRuntimeSnapshot::new(runtime, flags),
             route_algo: RouteAlgoType::Ospf,
             exit_nodes: Vec::new(),
+            static_routes: Vec::new(),
             foreign_context_default_flags,
         }
     }
@@ -772,6 +775,7 @@ pub struct PeerManagerCore {
     encryptor: Arc<dyn Encryptor + 'static>,
     data_compress_algo: CompressorAlgo,
     exit_nodes: Arc<RwLock<Vec<IpAddr>>>,
+    static_routes: Arc<RwLock<Vec<(cidr::Ipv4Cidr, Ipv4Addr)>>>,
     acl_filter: Arc<AclFilter>,
     context: Arc<CorePeerContext>,
     runtime_config: CoreRuntimeConfigStore,
@@ -941,6 +945,7 @@ impl PeerManagerCore {
             is_secure_mode_enabled,
             data_compress_algo,
             config.exit_nodes,
+            config.static_routes,
             config.foreign_context_default_flags,
             foreign_rpc_registrar,
         );
@@ -959,6 +964,7 @@ impl PeerManagerCore {
         is_secure_mode_enabled: bool,
         data_compress_algo: CompressorAlgo,
         exit_nodes: Vec<IpAddr>,
+        static_routes: Vec<(cidr::Ipv4Cidr, Ipv4Addr)>,
         foreign_context_default_flags: Flags,
         foreign_rpc_registrar: Arc<dyn ForeignNetworkRpcRegistrar>,
     ) -> Self {
@@ -1085,6 +1091,7 @@ impl PeerManagerCore {
         let peer_packet_process_pipeline = Arc::new(ArcSwap::from_pointee(Vec::new()));
         let nic_packet_process_pipeline = Arc::new(ArcSwap::from_pointee(Vec::new()));
         let exit_nodes = Arc::new(RwLock::new(exit_nodes));
+        let static_routes = Arc::new(RwLock::new(static_routes));
         let relay_peer_map = super::relay_peer_map::new_relay_peer_map(
             peers.clone(),
             Some(foreign_network_client.clone()),
@@ -1114,6 +1121,7 @@ impl PeerManagerCore {
             encryptor.clone(),
             data_compress_algo,
             exit_nodes.clone(),
+            static_routes.clone(),
             recent_traffic.clone(),
             traffic_metrics.clone(),
             acl_filter.clone(),
@@ -1145,6 +1153,7 @@ impl PeerManagerCore {
             encryptor,
             data_compress_algo,
             exit_nodes,
+            static_routes,
             acl_filter,
             runtime_config: core_context.runtime_config_store(),
             runtime_config_update: Mutex::new(()),
@@ -1785,6 +1794,11 @@ impl PeerManagerCore {
 
     pub async fn update_exit_nodes(&self, exit_nodes: Vec<IpAddr>) {
         *self.exit_nodes.write().await = exit_nodes;
+    }
+
+    /// #1693: hot-replace the local static route table.
+    pub async fn update_static_routes(&self, static_routes: Vec<(cidr::Ipv4Cidr, Ipv4Addr)>) {
+        *self.static_routes.write().await = static_routes;
     }
 
     /// Shares the network's current exit nodes, including later updates, while
@@ -2469,6 +2483,7 @@ pub(crate) struct PeerOutboundPacketRouter {
     encryptor: Arc<dyn Encryptor>,
     data_compress_algo: CompressorAlgo,
     exit_nodes: Arc<RwLock<Vec<IpAddr>>>,
+    static_routes: Arc<RwLock<Vec<(cidr::Ipv4Cidr, Ipv4Addr)>>>,
     recent_traffic: RecentTrafficTracker,
     traffic_metrics: Arc<TrafficMetricRecorder>,
     acl_filter: Arc<AclFilter>,
@@ -2489,6 +2504,7 @@ impl PeerOutboundPacketRouter {
         encryptor: Arc<dyn Encryptor>,
         data_compress_algo: CompressorAlgo,
         exit_nodes: Arc<RwLock<Vec<IpAddr>>>,
+        static_routes: Arc<RwLock<Vec<(cidr::Ipv4Cidr, Ipv4Addr)>>>,
         recent_traffic: RecentTrafficTracker,
         traffic_metrics: Arc<TrafficMetricRecorder>,
         acl_filter: Arc<AclFilter>,
@@ -2511,6 +2527,7 @@ impl PeerOutboundPacketRouter {
             encryptor,
             data_compress_algo,
             exit_nodes,
+            static_routes,
             recent_traffic,
             traffic_metrics,
             acl_filter,
@@ -2724,6 +2741,35 @@ impl PeerOutboundPacketRouter {
             .collect()
     }
 
+    /// #1693: longest-prefix match over static routes. `want_default` selects only
+    /// the `/0` route; otherwise only specific prefixes (>0) are considered. This lets
+    /// a specific static route rank ABOVE subnet-proxy while `0.0.0.0/0` ranks BELOW
+    /// it and only backstops traffic no peer/proxy/specific route claims
+    /// (IPsec split-tunnel semantics).
+    async fn find_static_route_peer(
+        &self,
+        dst: &Ipv4Addr,
+        want_default: bool,
+    ) -> Option<PeerId> {
+        let routes = self.static_routes.read().await;
+        let mut best: Option<(u8, Ipv4Addr)> = None;
+        for (cidr, gw) in routes.iter() {
+            let len = cidr.network_length();
+            let considered = if want_default { len == 0 } else { len > 0 };
+            if !considered || !cidr.contains(dst) {
+                continue;
+            }
+            match best {
+                None => best = Some((len, *gw)),
+                Some((bl, _)) if len > bl => best = Some((len, *gw)),
+                _ => {}
+            }
+        }
+        drop(routes);
+        let gw = best?.1;
+        self.peers.get_peer_id_by_ipv4_exact(&gw).await
+    }
+
     pub async fn get_msg_dst_peer_ipv4(&self, ipv4_addr: &Ipv4Addr) -> (Vec<PeerId>, bool) {
         let mut is_exit_node = false;
         let mut dst_peers = vec![];
@@ -2732,8 +2778,16 @@ impl PeerOutboundPacketRouter {
                 &self.peers.list_route_infos().await,
                 self.my_peer_id,
             ));
+        } else if let Some(peer_id) = self.peers.get_peer_id_by_ipv4_exact(ipv4_addr).await {
+            dst_peers.push(peer_id);
+        } else if let Some(peer_id) = self.find_static_route_peer(ipv4_addr, false).await {
+            dst_peers.push(peer_id);
+            is_exit_node = true;
         } else if let Some(peer_id) = self.peers.get_peer_id_by_ipv4(ipv4_addr).await {
             dst_peers.push(peer_id);
+        } else if let Some(peer_id) = self.find_static_route_peer(ipv4_addr, true).await {
+            dst_peers.push(peer_id);
+            is_exit_node = true;
         } else if !self
             .context
             .is_ip_in_same_network(&std::net::IpAddr::V4(*ipv4_addr))

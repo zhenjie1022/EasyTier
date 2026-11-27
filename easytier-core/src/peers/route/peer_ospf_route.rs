@@ -4702,6 +4702,10 @@ impl Route for PeerRoute {
         }
     }
 
+    async fn get_peer_id_by_ipv4_exact(&self, ipv4_addr: &Ipv4Addr) -> Option<PeerId> {
+        self.service_impl.route_table.get_peer_id_by_ipv4(ipv4_addr)
+    }
+
     async fn get_peer_id_by_ipv4(&self, ipv4_addr: &Ipv4Addr) -> Option<PeerId> {
         let route_table = &self.service_impl.route_table;
         if let Some(peer_id) = route_table.get_peer_id_by_ipv4(ipv4_addr) {

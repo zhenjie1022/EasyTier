@@ -120,6 +120,9 @@ pub trait ConfigLoader: Send + Sync {
 
     fn get_routes(&self) -> Option<Vec<cidr::Ipv4Cidr>>;
     fn set_routes(&self, routes: Option<Vec<cidr::Ipv4Cidr>>);
+    /// #1693: destination CIDR -> gateway virtual IPv4, stored as "cidr@gw" strings.
+    fn get_static_routes(&self) -> Vec<(cidr::Ipv4Cidr, std::net::Ipv4Addr)>;
+    fn set_static_routes(&self, routes: Vec<(cidr::Ipv4Cidr, std::net::Ipv4Addr)>);
 
     fn get_socks5_portal(&self) -> Option<url::Url>;
     fn set_socks5_portal(&self, addr: Option<url::Url>);
@@ -436,6 +439,8 @@ struct Config {
     vpn_portal_config: Option<VpnPortalConfig>,
 
     routes: Option<Vec<cidr::Ipv4Cidr>>,
+    /// #1693: each entry is "<cidr>@<gateway_virtual_ipv4>".
+    static_routes: Option<Vec<String>>,
 
     socks5_proxy: Option<url::Url>,
 
@@ -957,6 +962,32 @@ impl ConfigLoader for TomlConfig {
 
     fn set_routes(&self, routes: Option<Vec<cidr::Ipv4Cidr>>) {
         self.config.lock().unwrap().routes = routes;
+    }
+
+    fn get_static_routes(&self) -> Vec<(cidr::Ipv4Cidr, std::net::Ipv4Addr)> {
+        self.config
+            .lock()
+            .unwrap()
+            .static_routes
+            .clone()
+            .unwrap_or_default()
+            .into_iter()
+            .filter_map(|entry| {
+                let (cidr_s, gw_s) = entry.split_once('@')?;
+                let cidr = cidr_s.trim().parse().ok()?;
+                let gw = gw_s.trim().parse().ok()?;
+                Some((cidr, gw))
+            })
+            .collect()
+    }
+
+    fn set_static_routes(&self, routes: Vec<(cidr::Ipv4Cidr, std::net::Ipv4Addr)>) {
+        self.config.lock().unwrap().static_routes = Some(
+            routes
+                .into_iter()
+                .map(|(c, g)| format!("{c}@{g}"))
+                .collect(),
+        );
     }
 
     fn get_socks5_portal(&self) -> Option<url::Url> {

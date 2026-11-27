@@ -358,6 +358,15 @@ struct NetworkOptions {
     )]
     manual_routes: Option<Vec<String>>,
 
+    #[arg(
+        long,
+        env = "ET_STATIC_ROUTES",
+        value_delimiter = ',',
+        help = "static routes as CIDR@GATEWAY_VIRTUAL_IP, e.g. 10.0.1.0/24@10.126.126.3 (#1693)",
+        num_args = 0..
+    )]
+    static_routes: Option<Vec<String>>,
+
     #[cfg(feature = "socks5")]
     #[arg(
         long,
@@ -871,6 +880,25 @@ impl NetworkOptions {
                 );
             }
             cfg.set_routes(Some(routes));
+        }
+
+        if let Some(static_routes) = self.static_routes.as_ref() {
+            let mut parsed = Vec::with_capacity(static_routes.len());
+            for entry in static_routes {
+                let (cidr_s, gw_s) = entry
+                    .split_once('@')
+                    .with_context(|| format!("static route needs CIDR@GATEWAY: {}", entry))?;
+                let cidr: cidr::Ipv4Cidr = cidr_s
+                    .trim()
+                    .parse()
+                    .with_context(|| format!("bad cidr in static route: {}", entry))?;
+                let gw: std::net::Ipv4Addr = gw_s
+                    .trim()
+                    .parse()
+                    .with_context(|| format!("bad gateway ip in static route: {}", entry))?;
+                parsed.push((cidr, gw));
+            }
+            cfg.set_static_routes(parsed);
         }
 
         #[cfg(feature = "socks5")]

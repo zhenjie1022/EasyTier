@@ -279,13 +279,45 @@ impl CoreInstanceConfig {
                     MAX_DIRECT_CONNS_PER_PEER_IN_FOREIGN_NETWORK,
                 hmac_secret_digest: false,
             });
+        // fork: 借用 GUI 的「自定义路由」(manual_routes) 与「出口节点列表」(exit_nodes) 两个框，
+        // 默认按位置一对一 zip 成静态路由 (manual_routes[i] @ exit_nodes[i])，并停用二者原语义。
+        // 用 EASYTIER_STATIC_VIA_MANUAL_EXIT=0 (或 false) 可关闭，恢复标准行为。
+        let reinterpret_manual_as_static = std::env::var("EASYTIER_STATIC_VIA_MANUAL_EXIT")
+            .map(|v| v != "0" && !v.eq_ignore_ascii_case("false"))
+            .unwrap_or(true);
+        let zipped_static_routes: Vec<(cidr::Ipv4Cidr, std::net::Ipv4Addr)> =
+            if reinterpret_manual_as_static {
+                config
+                    .get_routes()
+                    .unwrap_or_default()
+                    .into_iter()
+                    .zip(config.get_exit_nodes().into_iter())
+                    .filter_map(|(c, gw)| match gw {
+                        std::net::IpAddr::V4(v4) => Some((c, v4)),
+                        _ => None,
+                    })
+                    .collect()
+            } else {
+                Vec::new()
+            };
         let peer = PortablePeerManagerConfig {
             snapshot: peer_snapshot,
             route_algo: RouteAlgoType::Ospf,
-            exit_nodes: if host.ignore_unsupported_config && !host.proxy_enabled {
+            exit_nodes: if reinterpret_manual_as_static
+                || (host.ignore_unsupported_config && !host.proxy_enabled)
+            {
                 Vec::new()
             } else {
                 config.get_exit_nodes()
+            },
+            static_routes: {
+                let mut s = if host.ignore_unsupported_config && !host.proxy_enabled {
+                    Vec::new()
+                } else {
+                    config.get_static_routes()
+                };
+                s.extend(zipped_static_routes.clone());
+                s
             },
             foreign_context_default_flags: host.runtime_flags(TomlConfig::default().get_flags()),
         };
@@ -335,9 +367,24 @@ impl CoreInstanceConfig {
                     config.get_port_forwards()
                 },
             },
-            manual_routes: config
-                .get_routes()
-                .map(|routes| routes.into_iter().collect::<BTreeSet<_>>()),
+            manual_routes: if reinterpret_manual_as_static {
+                None
+            } else {
+                config
+                    .get_routes()
+                    .map(|routes| routes.into_iter().collect::<BTreeSet<_>>())
+            },
+            static_route_cidrs: {
+                let mut set = config
+                    .get_static_routes()
+                    .into_iter()
+                    .map(|(c, _)| c)
+                    .collect::<BTreeSet<_>>();
+                if reinterpret_manual_as_static {
+                    set.extend(zipped_static_routes.iter().map(|(c, _)| *c));
+                }
+                (!set.is_empty()).then_some(set)
+            },
             proxy: ProxyRuntimeConfig {
                 enable_exit_node: flags.enable_exit_node || host.force_exit_node,
                 no_tun: flags.no_tun,
